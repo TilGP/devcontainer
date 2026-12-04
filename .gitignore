@@ -1,2 +1,4 @@
 .DS_Store
 settings.env
+__pycache__/
+tools/logs/

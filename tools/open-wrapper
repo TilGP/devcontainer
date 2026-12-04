@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""open: in-container shim that opens things on the macOS host.
+
+Mounted into the devcontainer as /usr/local/bin/open and /usr/local/bin/xdg-open by start-dev-container.
+Forwards to the host `command-bridge`, which:
+  * opens http(s) URLs in the host's default browser
+  * opens a directory (mounted into the container) in Finder; for a file,
+    reveals it in Finder instead of opening it
+
+Usage: open <url-or-path>...      (no flags are supported)
+Requires COMMAND_BRIDGE_ADDR (host:port) and the token in /run/command-bridge/token.
+"""
+
+import json
+import os
+import re
+import socket
+import sys
+import base64
+
+
+def die(msg, code=1):
+    sys.stderr.write(f"open (bridge shim): {msg}\n")
+    sys.exit(code)
+
+
+def token():
+    path = os.environ.get("COMMAND_BRIDGE_TOKEN_FILE", "/run/command-bridge/token")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            t = f.read().strip()
+            if t:
+                return t
+    except OSError:
+        pass
+    return os.environ.get("COMMAND_BRIDGE_TOKEN", "")
+
+
+def main(argv):
+    targets = argv[1:]
+    if not targets:
+        die("usage: open <url-or-path>...")
+    for t in targets:
+        if t.startswith("-"):
+            die(f"unsupported option: {t} (only URLs and paths are supported)")
+    out = []
+    for t in targets:
+        if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", t) and not t.startswith("/"):
+            out.append(t)  # URL: validated by the bridge
+        else:
+            out.append(os.path.abspath(t))
+
+    addr = os.environ.get("COMMAND_BRIDGE_ADDR", "")
+    if ":" not in addr:
+        die("COMMAND_BRIDGE_ADDR is not set; the devcontainer was not started with "
+            "the bridge enabled.")
+    host, port = addr.rsplit(":", 1)
+    req = {"token": token(), "type": "open", "targets": out}
+    try:
+        with socket.create_connection((host, int(port)), timeout=60) as s:
+            s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+            s.shutdown(socket.SHUT_WR)
+            buf = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        resp = json.loads(buf.decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        die(f"cannot reach command-bridge at {addr}: {exc}")
+    if "error" in resp:
+        die(f"bridge error: {resp['error']}")
+    err = base64.b64decode(resp.get("stderr_b64", ""))
+    if err:
+        sys.stderr.buffer.write(err)
+    sys.exit(resp.get("exit", 0))
+
+
+if __name__ == "__main__":
+    main(sys.argv)

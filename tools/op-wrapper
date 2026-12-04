@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""op: in-container shim for the 1Password CLI, proxied to the host.
+
+This script is mounted into the devcontainer as /usr/local/bin/op by
+start-dev-container. The real `op` is not installed in the container; instead
+every invocation is forwarded to the `command-bridge` running on the host, which
+executes the host `op` (with 1Password desktop app / biometric integration).
+
+Special-casing of `op run`:
+  `op run --env-file=FILE -- CMD...` must run CMD *inside the container*, not on
+  the host. So the shim asks the bridge only to resolve the env-file(s) (the
+  host builds and runs the `op run` itself), receives the resolved KEY/VALUE
+  pairs, then execs CMD locally with those variables injected.
+
+Other subcommands the bridge allows (read, inject, whoami, item get/list,
+document get, vault list/get) are forwarded to the host and their
+stdout/stderr/exit code returned. The bridge rejects everything else.
+
+Requires COMMAND_BRIDGE_ADDR (host:port) in the environment and the bridge token in
+/run/command-bridge/token (or $COMMAND_BRIDGE_TOKEN_FILE / $COMMAND_BRIDGE_TOKEN).
+"""
+
+import base64
+import json
+import os
+import socket
+import sys
+
+def die(msg, code=1):
+    sys.stderr.write(f"op (bridge shim): {msg}\n")
+    sys.exit(code)
+
+
+def bridge_addr():
+    addr = os.environ.get("COMMAND_BRIDGE_ADDR")
+    if not addr:
+        die("COMMAND_BRIDGE_ADDR is not set; the devcontainer was not started with "
+            "the 1Password bridge enabled.")
+    if ":" not in addr:
+        die(f"invalid COMMAND_BRIDGE_ADDR {addr!r} (expected host:port)")
+    host, port = addr.rsplit(":", 1)
+    try:
+        return host, int(port)
+    except ValueError:
+        die(f"invalid COMMAND_BRIDGE_ADDR {addr!r} (expected host:port)")
+
+
+def bridge_token():
+    path = os.environ.get("COMMAND_BRIDGE_TOKEN_FILE", "/run/command-bridge/token")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+            if tok:
+                return tok
+    except OSError:
+        pass
+    return os.environ.get("COMMAND_BRIDGE_TOKEN", "")
+
+
+def call_bridge(req):
+    host, port = bridge_addr()
+    req = dict(req, token=bridge_token(), env=dict(os.environ))
+
+    try:
+        with socket.create_connection((host, port), timeout=300) as s:
+            s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+            s.shutdown(socket.SHUT_WR)
+            buf = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+    except OSError as exc:
+        die(f"cannot reach command-bridge at {host}:{port}: {exc}\n"
+            "Is the host bridge running? Try re-launching the devcontainer.")
+
+    try:
+        resp = json.loads(buf.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        die("malformed response from command-bridge")
+
+    if "error" in resp:
+        die(f"bridge error: {resp['error']}")
+    return resp
+
+
+def split_run_args(run_args):
+    """Split args after `run` into (run_flags, user_cmd) around the `--`."""
+    for i, a in enumerate(run_args):
+        if a == "--":
+            return run_args[:i], run_args[i + 1:]
+    return run_args, None
+
+
+def parse_run_flags(run_flags):
+    """Return the absolute env-file paths. Only --env-file (and the no-op
+    --no-masking) are supported: the host builds the `op run` itself."""
+    env_files = []
+    i = 0
+    while i < len(run_flags):
+        a = run_flags[i]
+        if a == "--env-file":
+            if i + 1 >= len(run_flags):
+                die("--env-file requires a value")
+            env_files.append(os.path.abspath(run_flags[i + 1]))
+            i += 2
+        elif a.startswith("--env-file="):
+            env_files.append(os.path.abspath(a[len("--env-file="):]))
+            i += 1
+        elif a == "--no-masking":
+            i += 1
+        else:
+            die(f"unsupported `op run` flag through the bridge: {a} "
+                "(only --env-file is supported)")
+    return env_files
+
+
+def handle_run(run_args):
+    run_flags, user_cmd = split_run_args(run_args)
+    if user_cmd is None:
+        die("`op run` requires a command after `--` "
+            "(e.g. op run --env-file=.env -- your-command)")
+    if not user_cmd:
+        die("no command given after `--`")
+
+    env_files = parse_run_flags(run_flags)
+    if not env_files:
+        die("this shim currently supports `op run` only with --env-file "
+            "(secret resolution happens on the host).")
+
+    resp = call_bridge({"type": "resolve_env", "env_files": env_files})
+
+    if resp.get("exit", 1) != 0:
+        sys.stderr.buffer.write(base64.b64decode(resp.get("stderr_b64", "")))
+        sys.stderr.flush()
+        sys.exit(resp.get("exit", 1))
+
+    data = base64.b64decode(resp.get("stdout_b64", ""))
+    parts = data.split(b"\x00")
+    # Trailing element after the final NUL is empty; drop it.
+    if parts and parts[-1] == b"":
+        parts.pop()
+
+    child_env = dict(os.environ)
+    it = iter(parts)
+    for key in it:
+        try:
+            val = next(it)
+        except StopIteration:
+            break
+        child_env[key.decode("utf-8", "surrogateescape")] = \
+            val.decode("utf-8", "surrogateescape")
+
+    try:
+        os.execvpe(user_cmd[0], user_cmd, child_env)
+    except FileNotFoundError:
+        die(f"command not found: {user_cmd[0]}", 127)
+    except OSError as exc:
+        die(f"failed to exec {user_cmd[0]}: {exc}", 126)
+
+
+def handle_passthrough(args):
+    stdin_bytes = b""
+    if not sys.stdin.isatty():
+        try:
+            stdin_bytes = sys.stdin.buffer.read()
+        except OSError:
+            stdin_bytes = b""
+
+    resp = call_bridge({
+        "type": "exec",
+        "op_args": args,
+        "stdin_b64": base64.b64encode(stdin_bytes).decode("ascii"),
+    })
+    sys.stdout.buffer.write(base64.b64decode(resp.get("stdout_b64", "")))
+    sys.stdout.flush()
+    sys.stderr.buffer.write(base64.b64decode(resp.get("stderr_b64", "")))
+    sys.stderr.flush()
+    sys.exit(resp.get("exit", 0))
+
+
+def main(argv):
+    args = argv[1:]
+    subcommand = next((a for a in args if not a.startswith("-")), None)
+
+    if subcommand == "run":
+        idx = args.index("run")
+        handle_run(args[idx + 1:])
+    else:
+        handle_passthrough(args)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

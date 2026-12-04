@@ -1,0 +1,782 @@
+#!/usr/bin/env python3
+"""command-bridge: host-side proxy that lets the devcontainer run a small,
+allowlisted set of commands on the host, over a loopback TCP socket.
+
+Currently supported:
+  * 1Password CLI (`op`): inside a Linux devcontainer `op` cannot reach the
+    macOS 1Password desktop-app socket, so biometric auth is unavailable. The
+    container shim `op-wrapper` (mounted as /usr/local/bin/op) forwards
+    allowlisted `op` calls here and the bridge runs the real host `op`.
+  * `open`: the container shim `open-wrapper` (mounted as /usr/local/bin/open)
+    opens URLs in the host browser and directories in Finder.
+
+Subcommands:
+  serve    Run the bridge server (foreground).
+  ensure   Idempotently start the server in the background and print
+           `COMMAND_BRIDGE_PORT=` / `COMMAND_BRIDGE_CLIENT_DIR=` lines for the launcher.
+           `--root DIR` (repeatable) registers directories whose env-files
+           `op run` may resolve (the dirs mounted into the container).
+  stop     Stop a running background server.
+
+State lives in $COMMAND_BRIDGE_DIR (default: ~/.config/command-bridge):
+  client/token  shared secret, regenerated on every server start (0600);
+                the client/ dir is what gets mounted into containers
+  roots      registered env-file roots
+  port       TCP port the server listens on
+  bridge.pid pid of the background server
+  bridge.log server log (path configurable via $COMMAND_BRIDGE_LOG)
+
+The server stops itself when no devcontainer (docker label devcontainer=true)
+has been running for $COMMAND_BRIDGE_IDLE_TIMEOUT seconds (default 120, 0 = never).
+"""
+
+import base64
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+
+DEFAULT_PORT = 17790
+BIND_HOST = "127.0.0.1"
+MAX_REQUEST_BYTES = 32 * 1024 * 1024
+MAX_ENVFILE_BYTES = 1024 * 1024
+OP_TIMEOUT = 300
+MAX_CONCURRENT = 8
+
+# Also serves "open" requests (see tools/open-wrapper): http(s) URLs go to the
+# default browser, existing directories under a registered root open in Finder.
+#
+# SECURITY MODEL
+# Whoever holds the token (i.e. any process in the container) is treated as
+# untrusted. The bridge therefore never runs client-supplied command lines:
+#   * "exec"        only allowlisted read-style `op` subcommands, with flags that
+#                   read/write host files or change op's config rejected.
+#   * "resolve_env" the bridge itself builds the `op run` invocation; the client
+#                   only names env-files, which must live under a registered root
+#                   (the directories mounted into the container).
+# The host environment of `op` is never taken from the client wholesale; only
+# a few harmless OP_* vars (exec) or `$VAR`s referenced by the env-file
+# (resolve_env) are forwarded.
+
+ALLOWED_COMMANDS = {
+    ("read",), ("inject",), ("whoami",),
+    ("item", "get"), ("item", "list"),
+    ("document", "get"),
+    ("vault", "list"), ("vault", "get"),
+}
+EXEC_ENV_ALLOW = {"OP_ACCOUNT", "OP_FORMAT", "OP_ISO_TIMESTAMPS"}
+FORBIDDEN_LONG_FLAGS = {"--out-file", "--in-file", "--config", "--file-mode",
+                        "--session"}
+# Names that must never be forwarded from the container to the host `op`.
+ENV_BLOCKLIST = {
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "TMPDIR",
+    "SHLVL", "_", "ENV", "IFS", "CDPATH", "SHELLOPTS", "PS4", "PROMPT_COMMAND",
+    "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT",
+}
+ENV_BLOCK_PREFIXES = ("DYLD_", "LD_", "OP_", "XDG_", "BASH", "GIT_")
+
+# Runs on the host inside `op run`'s resolved environment: for every env-file
+# given as argument, print NAME\0VALUE\0 for each variable it defines.
+PRINTER = (
+    'for f in "$@"; do '
+    '[ -f "$f" ] || continue; '
+    'while IFS= read -r line || [ -n "$line" ]; do '
+    'line=${line#"${line%%[![:space:]]*}"}; '
+    'case "$line" in ""|"#"*) continue;; esac; '
+    'line=${line#export }; '
+    'key=${line%%=*}; '
+    'key=$(printf "%s" "$key" | tr -d "[:space:]"); '
+    'case "$key" in ""|*[!A-Za-z0-9_]*) continue;; esac; '
+    'eval "v=\\${$key-}"; '
+    'printf "%s\\0%s\\0" "$key" "$v"; '
+    'done < "$f"; '
+    "done"
+)
+VAR_REF = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def log(msg: str) -> None:
+    """Log to stderr (the background server's stderr is the log file)."""
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", file=sys.stderr, flush=True)
+
+
+def log_path() -> str:
+    """Log file: $COMMAND_BRIDGE_LOG, else <state dir>/bridge.log."""
+    p = os.environ.get("COMMAND_BRIDGE_LOG")
+    if p:
+        return os.path.abspath(os.path.expanduser(p))
+    return path_in_state("bridge.log")
+
+
+def log_to_file(msg: str) -> None:
+    """Append a line to the log file from a non-server process (ensure/stop)."""
+    try:
+        os.makedirs(os.path.dirname(log_path()), exist_ok=True)
+        with open(log_path(), "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+def state_dir() -> str:
+    d = os.environ.get("COMMAND_BRIDGE_DIR") or os.path.expanduser("~/.config/command-bridge")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def path_in_state(name: str) -> str:
+    return os.path.join(state_dir(), name)
+
+
+def client_dir() -> str:
+    """Directory mounted (read-only) into containers; holds the current token."""
+    d = path_in_state("client")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def token_path() -> str:
+    return os.path.join(client_dir(), "token")
+
+
+def read_file(path: str):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def write_new_token() -> str:
+    """Generate a fresh token on every server start. Written in place (same
+    inode) so running containers with the directory bind-mounted see it."""
+    tok = secrets.token_hex(32)
+    fd = os.open(token_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(tok + "\n")
+    os.chmod(token_path(), 0o600)
+    return tok
+
+
+def idle_timeout() -> int:
+    """Seconds without any running devcontainer before the bridge stops itself.
+    0 disables. Default 120."""
+    try:
+        return max(0, int(os.environ.get("COMMAND_BRIDGE_IDLE_TIMEOUT", "120")))
+    except ValueError:
+        return 120
+
+
+def configured_port() -> int:
+    env_port = os.environ.get("COMMAND_BRIDGE_PORT")
+    if env_port:
+        return int(env_port)
+    fp = read_file(path_in_state("port"))
+    if fp:
+        try:
+            return int(fp)
+        except ValueError:
+            pass
+    return DEFAULT_PORT
+
+
+def allowed_roots():
+    out = []
+    txt = read_file(path_in_state("roots")) or ""
+    for line in txt.splitlines():
+        line = line.strip()
+        if line:
+            out.append(line)
+    return out
+
+
+def register_roots(roots) -> None:
+    existing = set(allowed_roots())
+    new = [os.path.realpath(r) for r in roots if r]
+    new = [r for r in new if os.path.isdir(r) and r not in existing]
+    if not new:
+        return
+    fd = os.open(path_in_state("roots"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        for r in dict.fromkeys(new):
+            f.write(r + "\n")
+
+
+def under_root(real: str) -> bool:
+    for r in allowed_roots():
+        if real == r or real.startswith(r.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def env_name_ok(k: str) -> bool:
+    return (k not in ENV_BLOCKLIST and not k.startswith(ENV_BLOCK_PREFIXES)
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) is not None)
+
+
+def bad_flag(a: str) -> bool:
+    if a.startswith("--"):
+        return a.split("=", 1)[0] in FORBIDDEN_LONG_FLAGS
+    if a.startswith("-") and len(a) > 1:
+        # short flag cluster: reject -o (out file) and -i (in file)
+        return any(c in "oi" for c in a[1:])
+    return False
+
+
+def validate_exec_args(args):
+    """Return None if OK, else an error string."""
+    if args == ["--version"]:
+        return None
+    if not args or args[0].startswith("-"):
+        return "the subcommand must come first (no leading flags)"
+    cmd = next((c for c in ALLOWED_COMMANDS
+                if tuple(args[:len(c)]) == c), None)
+    if cmd is None:
+        return f"subcommand not allowed through the bridge: {' '.join(args[:2])}"
+    for a in args[len(cmd):]:
+        if a == "--":
+            break
+        if bad_flag(a):
+            return f"flag not allowed through the bridge: {a}"
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Server
+# --------------------------------------------------------------------------- #
+
+class Handler(socketserver.StreamRequestHandler):
+    # Give long-running ops room to finish / for Touch ID.
+    timeout = OP_TIMEOUT
+
+    def handle(self):
+        raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
+        if not raw:
+            return
+        if len(raw) > MAX_REQUEST_BYTES:
+            self._respond({"error": "request too large"})
+            return
+        try:
+            req = json.loads(raw.decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError
+        except (ValueError, UnicodeDecodeError):
+            self._respond({"error": "invalid request"})
+            return
+
+        if not secrets.compare_digest(str(req.get("token", "")), self.server.token):
+            log(f"DENY {self.client_address[0]} bad token")
+            self._respond({"error": "unauthorized"})
+            return
+
+        if req.get("ping"):
+            self._respond({"ok": True, "reauth": bool(self.server.reauth),
+                           "log": log_path(), "idle_timeout": idle_timeout()})
+            return
+
+        kind = req.get("type")
+        if not self.server.slots.acquire(blocking=False):
+            self._respond({"error": "bridge busy"})
+            return
+        try:
+            if kind == "exec":
+                self._handle_exec(req)
+            elif kind == "resolve_env":
+                self._handle_resolve_env(req)
+            elif kind == "open":
+                self._handle_open(req)
+            else:
+                log(f"DENY unknown request type {kind!r}")
+                self._respond({"error": "unknown request type"})
+        finally:
+            self.server.slots.release()
+
+    # -- helpers ----------------------------------------------------------- #
+
+    def _run_op(self, op_args, env, stdin_bytes=b""):
+        op_path = shutil.which("op")
+        if not op_path:
+            self._respond({"error": "op not found on host PATH"})
+            return
+        host_env = dict(os.environ)
+        host_env.update(env)
+        # When reauth is enabled, run each `op` as its own session leader
+        # (setsid) with no controlling tty. 1Password derives its terminal
+        # authorization from the session leader's identity + start time, so a
+        # fresh session per call forces a new biometric prompt every time
+        # instead of reusing the long-lived bridge's 10-minute session.
+        try:
+            proc = subprocess.run(
+                [op_path, *op_args],
+                input=stdin_bytes,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=host_env,
+                cwd="/",
+                timeout=OP_TIMEOUT,
+                start_new_session=self.server.reauth,
+            )
+        except subprocess.TimeoutExpired:
+            self._respond({"error": "op timed out"})
+            return
+        except Exception as exc:  # noqa: BLE001 - surface any spawn failure
+            self._respond({"error": f"failed to run op: {exc}"})
+            return
+        log(f"  -> exit {proc.returncode}")
+        self._respond({
+            "exit": proc.returncode,
+            "stdout_b64": base64.b64encode(proc.stdout).decode("ascii"),
+            "stderr_b64": base64.b64encode(proc.stderr).decode("ascii"),
+        })
+
+    @staticmethod
+    def _client_env(req):
+        env = req.get("env")
+        return env if isinstance(env, dict) else {}
+
+    def _handle_exec(self, req):
+        op_args = req.get("op_args")
+        if not isinstance(op_args, list) or not all(isinstance(a, str) for a in op_args):
+            self._respond({"error": "op_args must be a list of strings"})
+            return
+        err = validate_exec_args(op_args)
+        if err:
+            log(f"DENY exec {op_args[:3]}: {err}")
+            self._respond({"error": err})
+            return
+        stdin_bytes = b""
+        if req.get("stdin_b64"):
+            try:
+                stdin_bytes = base64.b64decode(req["stdin_b64"])
+            except (ValueError, TypeError):
+                stdin_bytes = b""
+        env = {k: v for k, v in self._client_env(req).items()
+               if k in EXEC_ENV_ALLOW and isinstance(v, str)}
+        log(f"EXEC op {' '.join(op_args)}")
+        self._run_op(op_args, env, stdin_bytes)
+
+    def _handle_resolve_env(self, req):
+        files = req.get("env_files")
+        if (not isinstance(files, list) or not files
+                or not all(isinstance(f, str) for f in files)):
+            self._respond({"error": "env_files must be a non-empty list of paths"})
+            return
+        real_files = []
+        wanted_vars = set()
+        for f in files:
+            real = os.path.realpath(f)
+            if not under_root(real):
+                log(f"DENY resolve_env {f}: outside registered roots")
+                self._respond({"error": f"env-file not under a directory mounted "
+                                        f"into the container: {f}"})
+                return
+            try:
+                if not os.path.isfile(real) or os.path.getsize(real) > MAX_ENVFILE_BYTES:
+                    raise OSError
+                with open(real, "r", encoding="utf-8", errors="replace") as fh:
+                    wanted_vars.update(VAR_REF.findall(fh.read()))
+            except OSError:
+                self._respond({"error": f"cannot read env-file: {f}"})
+                return
+            real_files.append(real)
+
+        client_env = self._client_env(req)
+        env = {}
+        # $VAR substitution inside the env-file: forward only referenced names.
+        for k in wanted_vars:
+            v = client_env.get(k)
+            if isinstance(v, str) and env_name_ok(k):
+                env[k] = v
+        for k in EXEC_ENV_ALLOW:
+            v = client_env.get(k)
+            if isinstance(v, str):
+                env[k] = v
+
+        op_args = ["run"]
+        for f in real_files:
+            op_args.append(f"--env-file={f}")
+        op_args += ["--no-masking", "--", "/bin/sh", "-c", PRINTER,
+                    "command-bridge-printer", *real_files]
+        log(f"RESOLVE_ENV {' '.join(real_files)} (vars: {sorted(env)})")
+        self._run_op(op_args, env)
+
+    def _handle_open(self, req):
+        """Open http(s) URLs in the default browser, or directories in Finder.
+        Never opens files/apps: files are only revealed (`open -R`)."""
+        targets = req.get("targets")
+        if (not isinstance(targets, list) or not targets or len(targets) > 20
+                or not all(isinstance(t, str) and t for t in targets)):
+            self._respond({"error": "targets must be 1-20 non-empty strings"})
+            return
+        cmds = []
+        for t in targets:
+            if re.match(r"https?://[^\s]+$", t, re.IGNORECASE):
+                cmds.append(["/usr/bin/open", t])
+                continue
+            if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", t) and not t.startswith("/"):
+                self._respond({"error": f"only http(s) URLs are allowed: {t}"})
+                return
+            real = os.path.realpath(t)
+            if not under_root(real) or not os.path.exists(real):
+                log(f"DENY open {t}: not an existing path under a mounted dir")
+                self._respond({"error": f"not an existing path under a directory "
+                                        f"mounted into the container: {t}"})
+                return
+            # A directory with an extension may be an app/bundle: reveal it
+            # instead of opening (which would launch it).
+            if os.path.isdir(real) and not os.path.splitext(real)[1]:
+                cmds.append(["/usr/bin/open", real])
+            else:
+                cmds.append(["/usr/bin/open", "-R", real])
+        for c in cmds:
+            log(f"OPEN {' '.join(c[1:])}")
+            try:
+                r = subprocess.run(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   cwd="/", timeout=30)
+            except Exception as exc:  # noqa: BLE001
+                self._respond({"error": f"open failed: {exc}"})
+                return
+            if r.returncode != 0:
+                self._respond({"exit": r.returncode,
+                               "stdout_b64": "",
+                               "stderr_b64": base64.b64encode(r.stderr).decode("ascii")})
+                return
+        self._respond({"exit": 0, "stdout_b64": "", "stderr_b64": ""})
+
+    def _respond(self, obj: dict):
+        try:
+            self.wfile.write((json.dumps(obj) + "\n").encode("utf-8"))
+            self.wfile.flush()
+        except OSError:
+            pass
+
+
+def reauth_enabled() -> bool:
+    val = os.environ.get("COMMAND_BRIDGE_REAUTH", "true").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+def count_devcontainers(docker: str) -> int:
+    """Number of running containers labelled devcontainer=true (0 on error,
+    e.g. the Docker daemon is not running)."""
+    try:
+        out = subprocess.run(
+            [docker, "ps", "-q", "--filter", "label=devcontainer=true"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            timeout=15, cwd="/").stdout
+    except Exception:  # noqa: BLE001
+        return 0
+    return len(out.split())
+
+
+def idle_watchdog(timeout: int) -> None:
+    """Stop the server once no devcontainer has been running for `timeout`
+    seconds (the grace period covers the launcher starting the bridge just
+    before `docker run`)."""
+    docker = shutil.which("docker")
+    if not docker:
+        log("idle-stop disabled: `docker` not found on PATH")
+        return
+    poll = min(15, max(1, timeout // 4))
+    idle_since = None
+    while True:
+        time.sleep(poll)
+        if count_devcontainers(docker) > 0:
+            idle_since = None
+            continue
+        idle_since = idle_since or time.time()
+        if time.time() - idle_since >= timeout:
+            log(f"IDLE no running devcontainer for {timeout}s; stopping")
+            os.kill(os.getpid(), signal.SIGTERM)  # -> KeyboardInterrupt in main
+            return
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, addr, token, reauth=True):
+        super().__init__(addr, Handler)
+        self.token = token
+        self.reauth = reauth
+        self.slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+
+
+def cmd_serve() -> int:
+    token = write_new_token()  # fresh secret on every server start
+    port = configured_port()
+    with open(path_in_state("port"), "w", encoding="utf-8") as f:
+        f.write(str(port) + "\n")
+
+    reauth = reauth_enabled()
+    try:
+        server = Server((BIND_HOST, port), token, reauth=reauth)
+    except OSError as exc:
+        print(f"command-bridge: cannot bind {BIND_HOST}:{port}: {exc}",
+              file=sys.stderr, flush=True)
+        return 1
+
+    # Raise out of serve_forever() from the main thread rather than calling
+    # server.shutdown() inside the handler (which deadlocks, since shutdown()
+    # waits for the serve_forever loop that the handler is blocking).
+    def handle_sig(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, handle_sig)
+
+    idle = idle_timeout()
+    if idle:
+        threading.Thread(target=idle_watchdog, args=(idle,), daemon=True).start()
+    log(f"STARTED command-bridge pid={os.getpid()} listen={BIND_HOST}:{port} "
+        f"reauth-per-call={'on' if reauth else 'off'} "
+        f"idle-stop={f'{idle}s' if idle else 'off'} "
+        f"op={shutil.which('op') or 'not found'} log={log_path()} "
+        f"roots={allowed_roots()}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        log(f"STOPPED command-bridge pid={os.getpid()}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# ensure / stop
+# --------------------------------------------------------------------------- #
+
+def ping_info(port: int, token: str):
+    """Return the ping response dict, or None if no healthy server answered."""
+    try:
+        with socket.create_connection((BIND_HOST, port), timeout=2) as s:
+            s.sendall((json.dumps({"token": token, "ping": True}) + "\n").encode())
+            s.shutdown(socket.SHUT_WR)
+            data = b""
+            s.settimeout(2)
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        resp = json.loads(data.decode())
+        return resp if resp.get("ok") is True else None
+    except (OSError, ValueError):
+        return None
+
+
+def ping(port: int, token: str) -> bool:
+    return ping_info(port, token) is not None
+
+
+def is_bridge_pid(pid: int) -> bool:
+    """True only if pid's command line is this command-bridge script."""
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True).stdout
+    except Exception:  # noqa: BLE001
+        return False
+    return "command-bridge" in out
+
+
+def reclaim_port(port: int) -> bool:
+    """Stop our own stale bridge processes. Refuses to touch anything else."""
+    stale = set(pids_on_port(port))
+    old_pid = read_file(path_in_state("bridge.pid"))
+    if old_pid and old_pid.isdigit():
+        stale.add(int(old_pid))
+    for sp in stale:
+        if not pid_alive(sp):
+            continue
+        if not is_bridge_pid(sp):
+            print(f"command-bridge: port {port} is held by pid {sp}, which is not an "
+                  f"command-bridge; refusing to kill it (set COMMAND_BRIDGE_PORT)",
+                  file=sys.stderr)
+            return False
+        print(f"command-bridge: stopping stale bridge pid {sp}", file=sys.stderr)
+        stop_pid(sp)
+    return True
+
+
+def cmd_ensure(argv) -> int:
+    roots = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--root" and i + 1 < len(argv):
+            roots.append(argv[i + 1])
+            i += 2
+        else:
+            i += 1
+    before = set(allowed_roots())
+    register_roots(roots)
+    added = sorted(set(allowed_roots()) - before)
+    if added:
+        log_to_file(f"ROOTS registered by ensure: {added}")
+    port = configured_port()
+
+    if not shutil.which("op"):
+        print("command-bridge: `op` not found on host PATH", file=sys.stderr)
+        return 1
+
+    desired_reauth = reauth_enabled()
+    token = read_file(token_path())
+    info = ping_info(port, token) if token else None
+    if info is not None and bool(info.get("reauth")) != desired_reauth:
+        reason = f"reauth-per-call changed to {'on' if desired_reauth else 'off'}"
+    elif info is not None and info.get("log") != log_path():
+        reason = f"log path changed to {log_path()}"
+    elif info is not None and info.get("idle_timeout") != idle_timeout():
+        reason = f"idle timeout changed to {idle_timeout()}s"
+    else:
+        reason = None
+    status = "reused"
+    if info is not None and reason:
+        print(f"command-bridge: restarting ({reason})", file=sys.stderr)
+        if not reclaim_port(port):
+            return 1
+        info = None
+        status = "restarted"
+
+    if info is None:
+        if status != "restarted":
+            status = "started"
+        if not reclaim_port(port):
+            return 1
+
+        os.makedirs(os.path.dirname(log_path()), exist_ok=True)
+        log_to_file(f"START requested ({reason or 'no running bridge'}); "
+                    f"launcher cwd={os.getcwd()}")
+        log_f = open(log_path(), "a", encoding="utf-8")
+        env = dict(os.environ, COMMAND_BRIDGE_PORT=str(port),
+                   COMMAND_BRIDGE_LOG=log_path())
+        proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "serve"],
+            stdout=log_f, stderr=log_f, stdin=subprocess.DEVNULL,
+            start_new_session=True, env=env,
+        )
+        with open(path_in_state("bridge.pid"), "w", encoding="utf-8") as f:
+            f.write(str(proc.pid) + "\n")
+
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            token = read_file(token_path())
+            if token and ping(port, token):
+                break
+            if proc.poll() is not None:
+                print("command-bridge: server exited during startup; see bridge.log",
+                      file=sys.stderr)
+                return 1
+            time.sleep(0.1)
+        else:
+            print("command-bridge: server did not become ready in time", file=sys.stderr)
+            return 1
+
+    # Consumed by start-dev-container. The token itself is NOT printed: it is
+    # delivered to containers by mounting the client dir read-only.
+    print(f"COMMAND_BRIDGE_PORT={port}")
+    print(f"COMMAND_BRIDGE_CLIENT_DIR={client_dir()}")
+    print(f"COMMAND_BRIDGE_STATUS={status}")
+    print(f"COMMAND_BRIDGE_PID={read_file(path_in_state('bridge.pid')) or '?'}")
+    print(f"COMMAND_BRIDGE_REAUTH={'on' if desired_reauth else 'off'}")
+    print(f"COMMAND_BRIDGE_LOG={log_path()}")
+    print(f"COMMAND_BRIDGE_IDLE_TIMEOUT={idle_timeout()}")
+    print(f"COMMAND_BRIDGE_ROOTS={os.pathsep.join(allowed_roots())}")
+    return 0
+
+
+def pids_on_port(port: int):
+    """Best-effort list of PIDs listening on 127.0.0.1:port (via lsof)."""
+    lsof = shutil.which("lsof")
+    if not lsof:
+        return []
+    try:
+        out = subprocess.run(
+            [lsof, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        ).stdout
+    except Exception:  # noqa: BLE001
+        return []
+    pids = []
+    for line in out.split():
+        try:
+            pids.append(int(line))
+        except ValueError:
+            pass
+    return pids
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def stop_pid(pid: int) -> bool:
+    """SIGTERM, then SIGKILL if it doesn't exit. Returns True if gone."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    for _ in range(20):  # up to ~2s
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    for _ in range(10):
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    return not pid_alive(pid)
+
+
+def cmd_stop() -> int:
+    pid = read_file(path_in_state("bridge.pid"))
+    if not pid:
+        print("command-bridge: no pid file", file=sys.stderr)
+        return 1
+    try:
+        pid_i = int(pid)
+    except ValueError:
+        print("command-bridge: invalid pid file", file=sys.stderr)
+        return 1
+    if not pid_alive(pid_i):
+        print("command-bridge: not running", file=sys.stderr)
+        return 0
+    if stop_pid(pid_i):
+        print(f"command-bridge: stopped (pid {pid})", file=sys.stderr)
+        return 0
+    print(f"command-bridge: failed to stop pid {pid}", file=sys.stderr)
+    return 1
+
+
+def main(argv) -> int:
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd == "serve":
+        return cmd_serve()
+    if cmd == "ensure":
+        return cmd_ensure(argv[2:])
+    if cmd == "stop":
+        return cmd_stop()
+    print(__doc__)
+    print("usage: command-bridge {serve|ensure|stop}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

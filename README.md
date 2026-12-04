@@ -16,6 +16,7 @@ won't match outside of my setup.
 - **Isolated Linux Environment:** Dedicated Docker named volumes (`devcontainer_local`, `devcontainer_config`, `devcontainer_cache`, `devcontainer_cursor`) isolate all `.local`, `.config`, `.cache`, and `.cursor` directories (such as Treesitter `.so` parsers, Mason binaries, shell data, and Cursor CLI state) from macOS binaries.
 - **Clean Project Mounts:** Always mounts `$HOME/projects` as well as the current project working directory, Git root, and essential configs (`.gitconfig`, `.ssh`).
 - **Compiler Variants:** Configurable via `VARIANTS` in `settings.env` (defaults: `clang`, `clang-tsan`, and `gcc`).
+- **Command Bridge:** A host-side proxy gives the container `op` (1Password CLI, including `op run --env-file=... -- <command>`, with full host biometric auth) and `open` (URLs in the host browser, folders in Finder). See [Command Bridge](#command-bridge).
 - **Project Independent:** Can be placed in `PATH` (e.g. `~/.local/bin/`) and launched from any project folder.
 
 ---
@@ -126,6 +127,14 @@ Override the settings file location by setting the `DEVCONTAINER_SETTINGS_FILE` 
 
 ---
 
+## Command Bridge
+
+A host-side proxy gives the container `op` (1Password CLI with biometric auth, e.g. `op run --env-file=.env -- <command>`) and `open` / `xdg-open` (URLs in the host browser, folders in Finder). It is enabled automatically when the host `op` CLI is installed; control it with `COMMAND_BRIDGE`, `COMMAND_BRIDGE_REAUTH`, `COMMAND_BRIDGE_LOG` and `COMMAND_BRIDGE_IDLE_TIMEOUT` in `settings.env` (the bridge stops itself when no devcontainer is running), or `--bridge` / `--no-bridge` per launch.
+
+See [`tools/README.md`](tools/README.md) for how it works, usage, the security model, and troubleshooting.
+
+---
+
 ## Command Reference
 
 ```
@@ -146,6 +155,7 @@ Modes:
 Options:
   --init-config      Copy host fish, tmux, and Neovim configs into the config volume
   --stop             Stop the running devcontainer for the current directory
+  --restart          Stop the running devcontainer for this directory and start a fresh one (no image rebuild)
   --re-build         Rebuild the container image before starting (pulls latest base image)
   --no-pull          Do not pull base image when rebuilding
   --verbose          Enable bash tracing (set -x)
@@ -153,6 +163,8 @@ Options:
   --root             Run container directly as root (default: match host user)
   --docker           Mount the host Docker socket (run containers from inside)
   --no-docker        Do not mount the Docker socket (overrides settings.env)
+  --bridge           Enable the command bridge (host `op` w/ biometric auth, `open`)
+  --no-bridge        Disable the command bridge (overrides settings.env)
   -w DIR             Set custom working directory inside container
   --name NAME        Set container name (default: dev-<cwd>, with -2, -3, ... if taken)
   -h, --help         Show help message
@@ -171,3 +183,6 @@ Options:
 | `build-devcontainer.sh` | Builds the Docker images (any configured variant, or `all`) |
 | `start-dev-container` | Project-independent launcher script to mount configs and start container |
 | `attach-dev-container` | Script to attach to running devcontainer with new fish shell and container picker |
+| `tools/command-bridge` | Host-side command proxy (runs host `op` with biometric auth, handles `open`) |
+| `tools/op-wrapper` | In-container `op` shim (mounted as `/usr/local/bin/op`) that talks to `command-bridge` |
+| `tools/open-wrapper` | In-container `open` shim (mounted as `/usr/local/bin/open`): URLs to host browser, directories to Finder |

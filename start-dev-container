@@ -114,6 +114,7 @@ CONTAINER_VARIANT="${CONTAINER_VARIANT:-${DEFAULT_CONTAINER_VARIANT:-clang}}"
 SHELL_MODE="${DEV_CONTAINER_SHELL:-${DEFAULT_SHELL_MODE:-tmux}}" # tmux, fish, or nvim
 EXTRA_DOCKER_ARGS=()
 REBUILD=false
+RESTART=false
 NO_PULL=false
 INIT_CONFIG=false
 STOP_CONTAINER=false
@@ -123,6 +124,12 @@ case "${MOUNT_DOCKER_SOCKET:-false}" in
     true | TRUE | yes | YES | 1 | on | ON) MOUNT_DOCKER_SOCKET=true ;;
     *) MOUNT_DOCKER_SOCKET=false ;;
 esac
+
+# Command bridge (host `op` + `open` for the container). "auto" (default)
+# enables it when the host `op` CLI is present; "true"/"false" force it on/off.
+# CLI flags --bridge / --no-bridge override.
+COMMAND_BRIDGE="${COMMAND_BRIDGE:-auto}"
+COMMAND_BRIDGE_REAUTH="${COMMAND_BRIDGE_REAUTH:-true}"
 
 show_help() {
     cat <<EOF
@@ -155,6 +162,8 @@ Modes:
 Options:
   --init-config      Copy host fish, tmux, and Neovim configs into the config volume
   --stop             Stop the running devcontainer for the current directory
+  --restart          Stop the running devcontainer for this directory and start a fresh one
+                     (applies changed settings/mounts; no image rebuild)
   --re-build         Rebuild the container image before starting (pulls latest base image)
   --no-pull          Do not pull base image when rebuilding
   --verbose          Enable bash tracing (set -x)
@@ -162,6 +171,8 @@ Options:
   --root             Run container directly as root (default: match host user)
   --docker           Mount the host Docker socket (run containers from inside)
   --no-docker        Do not mount the Docker socket (overrides settings.env)
+  --bridge           Enable the command bridge (host `op` w/ biometric auth, `open`)
+  --no-bridge        Disable the command bridge (overrides settings.env)
   -w DIR             Set custom working directory inside container
   --name NAME        Set container name (default: dev-<cwd>, with -2, -3, ... if taken)
   -h, --help         Show this help message
@@ -231,6 +242,18 @@ while [ $# -gt 0 ]; do
         ;;
     --no-docker | --no-docker-socket)
         MOUNT_DOCKER_SOCKET=false
+        shift
+        ;;
+    --bridge)
+        COMMAND_BRIDGE=true
+        shift
+        ;;
+    --no-bridge)
+        COMMAND_BRIDGE=false
+        shift
+        ;;
+    --restart)
+        RESTART=true
         shift
         ;;
     --re-build | --rebuild)
@@ -635,6 +658,97 @@ if [ "$MOUNT_DOCKER_SOCKET" = true ]; then
     fi
 fi
 
+# Command bridge: run host-side proxy and expose it to the container.
+# The container gets the shims /usr/local/bin/op, /usr/local/bin/open and /usr/local/bin/xdg-open plus COMMAND_BRIDGE_ADDR/TOKEN so
+# `op run --env-file=... -- <cmd>` resolves secrets via the host 1Password app.
+COMMAND_BRIDGE_ENABLE=false
+case "$COMMAND_BRIDGE" in
+    true | TRUE | yes | YES | 1 | on | ON) COMMAND_BRIDGE_ENABLE=true ;;
+    auto | AUTO)
+        if command -v op >/dev/null 2>&1; then
+            COMMAND_BRIDGE_ENABLE=true
+        fi
+        ;;
+esac
+
+if [ "$COMMAND_BRIDGE_ENABLE" = true ]; then
+    COMMAND_BRIDGE_SCRIPT="$SCRIPT_DIR/tools/command-bridge"
+    OP_WRAPPER_SCRIPT="$SCRIPT_DIR/tools/op-wrapper"
+    OPEN_WRAPPER_SCRIPT="$SCRIPT_DIR/tools/open-wrapper"
+    if [ ! -x "$COMMAND_BRIDGE_SCRIPT" ] || [ ! -f "$OP_WRAPPER_SCRIPT" ] || [ ! -f "$OPEN_WRAPPER_SCRIPT" ]; then
+        echo "Warning: command bridge requested but command-bridge/op-wrapper/open-wrapper not found in '$SCRIPT_DIR/tools'." >&2
+    elif ! command -v op >/dev/null 2>&1; then
+        echo "Warning: op bridge requested but host 'op' CLI not found; skipping." >&2
+    else
+        # Start (or reuse) the host bridge and read back its port + token.
+        # Forward COMMAND_BRIDGE_REAUTH so the bridge re-authenticates `op` per call
+        # (default) or reuses op's session, per settings.env.
+        # --root: dirs mounted into the container; the bridge only resolves
+        # env-files located under these.
+        _op_roots=(--root "$WORKDIR")
+        [ -n "${GIT_ROOT:-}" ] && _op_roots+=(--root "$GIT_ROOT")
+        [ -n "${PROJECTS_DIR:-}" ] && _op_roots+=(--root "$PROJECTS_DIR")
+        if COMMAND_BRIDGE_ENV="$(COMMAND_BRIDGE_REAUTH="$COMMAND_BRIDGE_REAUTH" COMMAND_BRIDGE_LOG="${COMMAND_BRIDGE_LOG:-}" COMMAND_BRIDGE_IDLE_TIMEOUT="${COMMAND_BRIDGE_IDLE_TIMEOUT:-120}" "$COMMAND_BRIDGE_SCRIPT" ensure "${_op_roots[@]}")"; then
+            COMMAND_BRIDGE_PORT=""
+            COMMAND_BRIDGE_CLIENT_DIR=""
+            _bridge_status="" _bridge_pid="" _bridge_reauth="" _bridge_log="" _bridge_roots="" _bridge_idle=""
+            while IFS='=' read -r _k _v; do
+                case "$_k" in
+                    COMMAND_BRIDGE_PORT) COMMAND_BRIDGE_PORT="$_v" ;;
+                    COMMAND_BRIDGE_CLIENT_DIR) COMMAND_BRIDGE_CLIENT_DIR="$_v" ;;
+                    COMMAND_BRIDGE_STATUS) _bridge_status="$_v" ;;
+                    COMMAND_BRIDGE_PID) _bridge_pid="$_v" ;;
+                    COMMAND_BRIDGE_REAUTH) _bridge_reauth="$_v" ;;
+                    COMMAND_BRIDGE_LOG) _bridge_log="$_v" ;;
+                    COMMAND_BRIDGE_ROOTS) _bridge_roots="$_v" ;;
+                    COMMAND_BRIDGE_IDLE_TIMEOUT) _bridge_idle="$_v" ;;
+                esac
+            done <<< "$COMMAND_BRIDGE_ENV"
+
+            if [ -n "$COMMAND_BRIDGE_PORT" ] && [ -d "$COMMAND_BRIDGE_CLIENT_DIR" ]; then
+                # With --net=host the container shares the host loopback, so
+                # 127.0.0.1 reaches the bridge directly; otherwise use the
+                # Docker host-gateway name.
+                COMMAND_BRIDGE_HOST="127.0.0.1"
+                _net_host=false
+                for _a in "${DOCKER_RUN_ARGS[@]}"; do
+                    if [ "$_a" = "--net=host" ] || [ "$_a" = "--network=host" ]; then
+                        _net_host=true
+                        break
+                    fi
+                done
+                if [ "$_net_host" != true ]; then
+                    COMMAND_BRIDGE_HOST="host.docker.internal"
+                    DOCKER_RUN_ARGS+=("--add-host=host.docker.internal:host-gateway")
+                fi
+
+                DOCKER_RUN_ARGS+=(
+                    "-v" "${OP_WRAPPER_SCRIPT}:/usr/local/bin/op:ro"
+                    "-v" "${OPEN_WRAPPER_SCRIPT}:/usr/local/bin/open:ro"
+                    "-v" "${OPEN_WRAPPER_SCRIPT}:/usr/local/bin/xdg-open:ro"
+                    # Token is delivered via a read-only file mount (not -e), so it
+                    # is absent from `docker inspect` and the host process list,
+                    # and a restarted bridge's new token is picked up live.
+                    "-v" "${COMMAND_BRIDGE_CLIENT_DIR}:/run/command-bridge:ro"
+                    "-e" "COMMAND_BRIDGE_ADDR=${COMMAND_BRIDGE_HOST}:${COMMAND_BRIDGE_PORT}"
+                )
+
+                echo "Command bridge ${_bridge_status:-running}: 127.0.0.1:${COMMAND_BRIDGE_PORT} (pid ${_bridge_pid:-?}), op reauth-per-call ${_bridge_reauth:-?}"
+                echo "  shims: op, open, xdg-open -> ${COMMAND_BRIDGE_HOST}:${COMMAND_BRIDGE_PORT}"
+                echo "  log:   ${_bridge_log}"
+                if [ "${_bridge_idle:-0}" != 0 ]; then
+                    echo "  auto-stops after ${_bridge_idle}s without a running devcontainer"
+                fi
+                echo "  roots: ${_bridge_roots//:/, }"
+            else
+                echo "Warning: command-bridge did not report a port/client dir; skipping." >&2
+            fi
+        else
+            echo "Warning: failed to start command-bridge on the host; skipping." >&2
+        fi
+    fi
+fi
+
 # Ccache configuration if available
 if [ -d "$HOST_HOME/.ccache" ]; then
     DOCKER_RUN_ARGS+=(
@@ -730,8 +844,12 @@ else
     done
 fi
 
-if [ -n "$TARGET_CID" ] && [ "$REBUILD" = true ]; then
-    echo "Rebuild requested. Stopping existing container ($TARGET_CID)..."
+if [ -n "$TARGET_CID" ] && { [ "$REBUILD" = true ] || [ "$RESTART" = true ]; }; then
+    if [ "$REBUILD" = true ]; then
+        echo "Rebuild requested. Stopping existing container ($TARGET_CID)..."
+    else
+        echo "Restart requested. Stopping existing container ($TARGET_CID)..."
+    fi
     docker stop "$TARGET_CID" >/dev/null 2>&1 || true
     TARGET_CID=""
 fi
