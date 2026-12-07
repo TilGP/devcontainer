@@ -8,6 +8,7 @@ ARG NVIM_VERSION=0.12.6
 ARG TMUX_VERSION=3.8
 ARG UV_VERSION=0.13.7
 ARG GO_VERSION=1.27.4
+ARG RUST_VERSION=1.100.1
 ARG DOCKER_VERSION=29.9.3
 ARG GRPCURL_VERSION=1.9.4
 ARG CODELLDB_VERSION=1.12.3
@@ -153,6 +154,62 @@ RUN set -ex; \
     ln -sf /usr/local/go/bin/go /usr/local/bin/go; \
     ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt; \
     /usr/local/bin/go version
+
+# Install Rust via rustup. The toolchain is pinned; rustfmt, clippy, and
+# rust-analyzer are included. Proxies in /usr/local/cargo/bin need RUSTUP_HOME
+# and CARGO_HOME. start-dev-container replaces PATH, so /usr/local/bin wrappers
+# set those variables. rust-analyzer is the real binary: editors launch
+# /usr/local/cargo/bin/rust-analyzer, and the rustup proxy fails when that
+# variable is unset.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo
+
+RUN set -ex; \
+    echo "Installing Rust ${RUST_VERSION}..."; \
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+    | sh -s -- -y --no-modify-path --profile minimal \
+        --component rustfmt --component clippy --component rust-analyzer \
+        --default-toolchain "${RUST_VERSION}"; \
+    chmod -R a+w "${RUSTUP_HOME}" "${CARGO_HOME}"; \
+    ARCH="$(uname -m)"; \
+    case "${ARCH}" in \
+    aarch64|arm64) triple="aarch64-unknown-linux-gnu" ;; \
+    x86_64|amd64)  triple="x86_64-unknown-linux-gnu" ;; \
+    *) echo "Unsupported architecture: ${ARCH}" >&2; exit 1 ;; \
+    esac; \
+    ln -sfn "${RUSTUP_HOME}/toolchains/${RUST_VERSION}-${triple}/bin/rust-analyzer" \
+        /usr/local/cargo/bin/rust-analyzer; \
+    ln -sfn "${RUSTUP_HOME}/toolchains/${RUST_VERSION}-${triple}/bin/rust-analyzer" \
+        /usr/local/bin/rust-analyzer; \
+    printf '%s\n' \
+        'export RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}"' \
+        'export CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}"' \
+        >> /usr/local/cargo/env; \
+    printf '%s\n' \
+        'set -gx RUSTUP_HOME /usr/local/rustup' \
+        'set -gx CARGO_HOME /usr/local/cargo' \
+        >> /usr/local/cargo/env.fish; \
+    printf '%s\n' \
+        '#!/bin/sh' \
+        'export RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}"' \
+        'export CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}"' \
+        'exec "/usr/local/cargo/bin/$(basename "$0")" "$@"' \
+        > /usr/local/bin/rustup-proxy; \
+    chmod 755 /usr/local/bin/rustup-proxy; \
+    for tool in rustup rustc cargo rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver rust-gdb rust-gdbgui rust-lldb; do \
+        ln -sf rustup-proxy "/usr/local/bin/${tool}"; \
+    done; \
+    mkdir -p /etc/fish/conf.d; \
+    printf '%s\n' \
+        'set -gx RUSTUP_HOME /usr/local/rustup' \
+        'set -gx CARGO_HOME /usr/local/cargo' \
+        'fish_add_path -a /usr/local/cargo/bin' \
+        > /etc/fish/conf.d/rust.fish; \
+    rustc --version; \
+    cargo --version; \
+    rustfmt --version; \
+    cargo clippy --version; \
+    rust-analyzer --version
 
 # Install Docker CLI (client only) so a mounted host socket can start containers
 RUN set -ex; \

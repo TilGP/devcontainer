@@ -74,7 +74,9 @@ if [ -n "$DEV_USER" ] && [ "$DEV_USER" != "root" ]; then
     export HOME="$DEV_HOME"
     export USER="$DEV_USER"
     export GOPATH="${GOPATH:-$DEV_HOME/go}"
-    export PATH="$DEV_HOME/.local/bin:$GOPATH/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+    export RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}"
+    export CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}"
+    export PATH="$DEV_HOME/.local/bin:$GOPATH/bin:/usr/local/sbin:/usr/local/bin:/usr/local/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
     export EDITOR="${EDITOR:-nvim}"
     export VISUAL="${VISUAL:-nvim}"
 
@@ -92,7 +94,9 @@ else
     fi
 
     export GOPATH="${GOPATH:-/root/go}"
-    export PATH="/root/.local/bin:$GOPATH/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+    export RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}"
+    export CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}"
+    export PATH="/root/.local/bin:$GOPATH/bin:/usr/local/sbin:/usr/local/bin:/usr/local/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
     export EDITOR="${EDITOR:-nvim}"
     export VISUAL="${VISUAL:-nvim}"
     exec "$@"
