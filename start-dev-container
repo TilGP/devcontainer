@@ -639,12 +639,24 @@ if [ "$MOUNT_DOCKER_SOCKET" = true ]; then
         fi
         unset _docker_host_sock
     fi
-    if [ -z "$HOST_DOCKER_SOCK" ] && [ -S /var/run/docker.sock ]; then
-        HOST_DOCKER_SOCK="/var/run/docker.sock"
+    # Prefer the socket of the active docker context: that is the daemon the
+    # host `docker` CLI uses. /var/run/docker.sock can be a stale symlink to
+    # another engine (e.g. Docker Desktop while OrbStack is running).
+    if [ -z "$HOST_DOCKER_SOCK" ]; then
+        _ctx_host="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+        if [[ "$_ctx_host" == unix://* ]] && [ -S "${_ctx_host#unix://}" ]; then
+            HOST_DOCKER_SOCK="${_ctx_host#unix://}"
+        fi
+        unset _ctx_host
     fi
-    if [ -z "$HOST_DOCKER_SOCK" ] && [ -S "$HOST_HOME/.docker/run/docker.sock" ]; then
-        HOST_DOCKER_SOCK="$HOST_HOME/.docker/run/docker.sock"
-    fi
+    for _sock in /var/run/docker.sock \
+        "$HOST_HOME/.docker/run/docker.sock" \
+        "$HOST_HOME/.orbstack/run/docker.sock"; do
+        if [ -z "$HOST_DOCKER_SOCK" ] && [ -S "$_sock" ]; then
+            HOST_DOCKER_SOCK="$_sock"
+        fi
+    done
+    unset _sock
 
     if [ -n "$HOST_DOCKER_SOCK" ]; then
         echo "Mounting Docker socket: ${HOST_DOCKER_SOCK} -> /var/run/docker.sock"

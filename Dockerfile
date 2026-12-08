@@ -10,6 +10,7 @@ ARG UV_VERSION=0.13.7
 ARG GO_VERSION=1.27.4
 ARG RUST_VERSION=1.100.1
 ARG DOCKER_VERSION=29.9.3
+ARG AWSCLI_VERSION=2.43.3
 ARG GRPCURL_VERSION=1.9.4
 ARG CODELLDB_VERSION=1.12.3
 
@@ -223,6 +224,22 @@ RUN set -ex; \
     curl -fsSL "https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/docker-${DOCKER_VERSION}.tgz" \
     | tar -xz -C /usr/local/bin --strip-components=1 docker/docker; \
     /usr/local/bin/docker --version
+
+# Install AWS CLI v2 from the official installer (pinned version)
+RUN set -ex; \
+    ARCH="$(uname -m)"; \
+    case "${ARCH}" in \
+    aarch64|arm64) AWS_ARCH="aarch64" ;; \
+    x86_64|amd64)  AWS_ARCH="x86_64" ;; \
+    *) echo "Unsupported architecture: ${ARCH}" >&2; exit 1 ;; \
+    esac; \
+    echo "Installing AWS CLI ${AWSCLI_VERSION} for linux-${AWS_ARCH}..."; \
+    curl -fsSL --retry 3 -o /tmp/awscliv2.zip \
+    "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_ARCH}-${AWSCLI_VERSION}.zip"; \
+    unzip -q /tmp/awscliv2.zip -d /tmp; \
+    /tmp/aws/install; \
+    rm -rf /tmp/aws /tmp/awscliv2.zip; \
+    aws --version
 
 # Install GitHub CLI (gh) from the official apt repository
 RUN set -ex; \
