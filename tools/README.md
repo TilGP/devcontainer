@@ -103,10 +103,11 @@ Replies: `{"exit", "stdout_b64", "stderr_b64"}` or `{"error": "..."}`.
 ### `exec` allowlist
 
 Allowed: `read`, `inject`, `whoami`, `item get`, `item list`, `document get`,
-`vault list`, `vault get`, and `--version`. The subcommand must come first (no
-leading flags). Rejected flags: `--out-file`/`-o`, `--in-file`/`-i`, `--config`,
-`--file-mode`, `--session` (they read/write host files or change op's config).
-`op inject` therefore takes its template on stdin only.
+`vault list`, `vault get`, `completion`, `__complete`, `__completeNoDesc`, and
+`--version`. The subcommand must come first (no leading flags). Rejected flags:
+`--out-file`/`-o`, `--in-file`/`-i`, `--config`, `--file-mode`, `--session`
+(they read/write host files or change op's config). `op inject` therefore takes
+its template on stdin only.
 
 ### `resolve_env` and how `op run` works
 

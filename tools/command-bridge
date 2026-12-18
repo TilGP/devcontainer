@@ -71,6 +71,7 @@ ALLOWED_COMMANDS = {
     ("item", "get"), ("item", "list"),
     ("document", "get"),
     ("vault", "list"), ("vault", "get"),
+    ("completion",), ("__complete",), ("__completeNoDesc",),
 }
 EXEC_ENV_ALLOW = {"OP_ACCOUNT", "OP_FORMAT", "OP_ISO_TIMESTAMPS"}
 FORBIDDEN_LONG_FLAGS = {"--out-file", "--in-file", "--config", "--file-mode",
