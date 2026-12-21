@@ -13,6 +13,7 @@ ARG DOCKER_VERSION=29.9.3
 ARG AWSCLI_VERSION=2.43.3
 ARG GRPCURL_VERSION=1.9.4
 ARG CODELLDB_VERSION=1.12.3
+ARG NODE_VERSION=26.15.1
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV LANG=C.UTF-8
@@ -44,8 +45,6 @@ RUN apt-get update -qq && \
     luarocks \
     most \
     ncurses-term \
-    nodejs \
-    npm \
     openjdk-25-jdk \
     procps \
     python3 \
@@ -279,6 +278,34 @@ RUN set -ex; \
     ln -s /opt/codelldb/extension/adapter/codelldb /usr/local/bin/codelldb; \
     rm /tmp/codelldb.vsix; \
     test -x /usr/local/bin/codelldb
+
+# Install Node.js from nodejs.org (includes npm and npx), pinned and checksum-verified
+RUN set -ex; \
+    ARCH="$(uname -m)"; \
+    case "${ARCH}" in \
+    aarch64|arm64) NODE_ARCH="arm64" ;; \
+    x86_64|amd64)  NODE_ARCH="x64" ;; \
+    *) echo "Unsupported architecture: ${ARCH}" >&2; exit 1 ;; \
+    esac; \
+    echo "Installing Node.js ${NODE_VERSION} for linux-${NODE_ARCH}..."; \
+    cd /tmp; \
+    NODE_TARBALL="node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"; \
+    curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_TARBALL}"; \
+    curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt"; \
+    grep " ${NODE_TARBALL}\$" SHASUMS256.txt | sha256sum -c -; \
+    rm -rf /usr/local/lib/nodejs; \
+    mkdir -p /usr/local/lib/nodejs; \
+    tar -xJf "${NODE_TARBALL}" -C /usr/local/lib/nodejs; \
+    NODE_DIR="/usr/local/lib/nodejs/node-v${NODE_VERSION}-linux-${NODE_ARCH}"; \
+    for bin in node npm npx corepack; do \
+        ln -sf "${NODE_DIR}/bin/${bin}" "/usr/local/bin/${bin}"; \
+    done; \
+    rm -f "${NODE_TARBALL}" SHASUMS256.txt; \
+    cd /; \
+    node --version; \
+    npm --version; \
+    npx --version
+
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
