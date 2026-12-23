@@ -8,6 +8,7 @@ allowlisted set of host commands (1Password CLI, `open`).
 | `command-bridge` | macOS host | Proxy server. Executes allowlisted requests on the host. |
 | `op-wrapper` | container | Shim mounted as `/usr/local/bin/op`. |
 | `open-wrapper` | container | Shim mounted as `/usr/local/bin/open` **and** `/usr/local/bin/xdg-open`. |
+| `osascript-wrapper` | container | Shim mounted as `/usr/local/bin/osascript` (allowlisted `display dialog` only). |
 
 ## Why
 
@@ -97,6 +98,7 @@ Every request carries `"token"`. Request types:
 | `exec` | `op_args`, `stdin_b64`, `env` | Run an allowlisted `op` subcommand. |
 | `resolve_env` | `env_files`, `env` | Resolve env-files via host `op run` (see below). |
 | `open` | `targets` | Open URLs / folders on the host. |
+| `dialog` | `message`, `giving_up_after` | Show a macOS `System Events` dialog on the host (returns `timeout` or `dismissed`). |
 
 Replies: `{"exit", "stdout_b64", "stderr_b64"}` or `{"error": "..."}`.
 

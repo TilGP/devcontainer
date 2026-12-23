@@ -671,8 +671,8 @@ if [ "$MOUNT_DOCKER_SOCKET" = true ]; then
 fi
 
 # Command bridge: run host-side proxy and expose it to the container.
-# The container gets the shims /usr/local/bin/op, /usr/local/bin/open and /usr/local/bin/xdg-open plus COMMAND_BRIDGE_ADDR/TOKEN so
-# `op run --env-file=... -- <cmd>` resolves secrets via the host 1Password app.
+# The container gets the shims /usr/local/bin/op, /usr/local/bin/open, /usr/local/bin/xdg-open
+# and /usr/local/bin/osascript plus COMMAND_BRIDGE_ADDR/TOKEN so host-integrated tools work.
 COMMAND_BRIDGE_ENABLE=false
 case "$COMMAND_BRIDGE" in
     true | TRUE | yes | YES | 1 | on | ON) COMMAND_BRIDGE_ENABLE=true ;;
@@ -687,8 +687,9 @@ if [ "$COMMAND_BRIDGE_ENABLE" = true ]; then
     COMMAND_BRIDGE_SCRIPT="$SCRIPT_DIR/tools/command-bridge"
     OP_WRAPPER_SCRIPT="$SCRIPT_DIR/tools/op-wrapper"
     OPEN_WRAPPER_SCRIPT="$SCRIPT_DIR/tools/open-wrapper"
-    if [ ! -x "$COMMAND_BRIDGE_SCRIPT" ] || [ ! -f "$OP_WRAPPER_SCRIPT" ] || [ ! -f "$OPEN_WRAPPER_SCRIPT" ]; then
-        echo "Warning: command bridge requested but command-bridge/op-wrapper/open-wrapper not found in '$SCRIPT_DIR/tools'." >&2
+    OSASCRIPT_WRAPPER_SCRIPT="$SCRIPT_DIR/tools/osascript-wrapper"
+    if [ ! -x "$COMMAND_BRIDGE_SCRIPT" ] || [ ! -f "$OP_WRAPPER_SCRIPT" ] || [ ! -f "$OPEN_WRAPPER_SCRIPT" ] || [ ! -f "$OSASCRIPT_WRAPPER_SCRIPT" ]; then
+        echo "Warning: command bridge requested but command-bridge/op-wrapper/open-wrapper/osascript-wrapper not found in '$SCRIPT_DIR/tools'." >&2
     elif ! command -v op >/dev/null 2>&1; then
         echo "Warning: op bridge requested but host 'op' CLI not found; skipping." >&2
     else
@@ -738,6 +739,7 @@ if [ "$COMMAND_BRIDGE_ENABLE" = true ]; then
                     "-v" "${OP_WRAPPER_SCRIPT}:/usr/local/bin/op:ro"
                     "-v" "${OPEN_WRAPPER_SCRIPT}:/usr/local/bin/open:ro"
                     "-v" "${OPEN_WRAPPER_SCRIPT}:/usr/local/bin/xdg-open:ro"
+                    "-v" "${OSASCRIPT_WRAPPER_SCRIPT}:/usr/local/bin/osascript:ro"
                     # Token is delivered via a read-only file mount (not -e), so it
                     # is absent from `docker inspect` and the host process list,
                     # and a restarted bridge's new token is picked up live.
@@ -746,7 +748,7 @@ if [ "$COMMAND_BRIDGE_ENABLE" = true ]; then
                 )
 
                 echo "Command bridge ${_bridge_status:-running}: 127.0.0.1:${COMMAND_BRIDGE_PORT} (pid ${_bridge_pid:-?}), op reauth-per-call ${_bridge_reauth:-?}"
-                echo "  shims: op, open, xdg-open -> ${COMMAND_BRIDGE_HOST}:${COMMAND_BRIDGE_PORT}"
+                echo "  shims: op, open, xdg-open, osascript -> ${COMMAND_BRIDGE_HOST}:${COMMAND_BRIDGE_PORT}"
                 echo "  log:   ${_bridge_log}"
                 if [ "${_bridge_idle:-0}" != 0 ]; then
                     echo "  auto-stops after ${_bridge_idle}s without a running devcontainer"

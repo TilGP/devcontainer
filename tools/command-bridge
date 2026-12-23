@@ -9,6 +9,9 @@ Currently supported:
     allowlisted `op` calls here and the bridge runs the real host `op`.
   * `open`: the container shim `open-wrapper` (mounted as /usr/local/bin/open)
     opens URLs in the host browser and directories in Finder.
+  * `osascript` (dialog): the container shim `osascript-wrapper` (mounted as
+    /usr/local/bin/osascript) displays allowlisted macOS dialogs on the host
+    (e.g. for jenkins-job-finish-notifier).
 
 Subcommands:
   serve    Run the bridge server (foreground).
@@ -50,6 +53,23 @@ MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_ENVFILE_BYTES = 1024 * 1024
 OP_TIMEOUT = 300
 MAX_CONCURRENT = 8
+MAX_DIALOG_MESSAGE_LEN = 1000
+MAX_DIALOG_TIMEOUT = 300
+
+DIALOG_SCRIPT = """on run argv
+    set msg to item 1 of argv
+    set timeoutSecs to (item 2 of argv) as integer
+    set outcome to ""
+    tell application "System Events"
+        set d to display dialog msg giving up after timeoutSecs
+        if gave up of d then
+            set outcome to "timeout"
+        else
+            set outcome to "dismissed"
+        end if
+    end tell
+    return outcome
+end run"""
 
 # Also serves "open" requests (see tools/open-wrapper): http(s) URLs go to the
 # default browser, existing directories under a registered root open in Finder.
@@ -294,6 +314,8 @@ class Handler(socketserver.StreamRequestHandler):
                 self._handle_resolve_env(req)
             elif kind == "open":
                 self._handle_open(req)
+            elif kind == "dialog":
+                self._handle_dialog(req)
             else:
                 log(f"DENY unknown request type {kind!r}")
                 self._respond({"error": "unknown request type"})
@@ -451,6 +473,42 @@ class Handler(socketserver.StreamRequestHandler):
                                "stderr_b64": base64.b64encode(r.stderr).decode("ascii")})
                 return
         self._respond({"exit": 0, "stdout_b64": "", "stderr_b64": ""})
+
+    def _handle_dialog(self, req):
+        """Show a macOS System Events dialog on the host with a fixed script.
+        The message is passed via argv to osascript (never interpolated)."""
+        message = req.get("message")
+        if (not isinstance(message, str) or not message
+                or len(message) > MAX_DIALOG_MESSAGE_LEN):
+            self._respond({"error": f"message must be a 1-{MAX_DIALOG_MESSAGE_LEN} char string"})
+            return
+        giving_up_after = req.get("giving_up_after", 5)
+        if (isinstance(giving_up_after, bool)
+                or not isinstance(giving_up_after, int)
+                or not (1 <= giving_up_after <= MAX_DIALOG_TIMEOUT)):
+            self._respond({"error": f"giving_up_after must be an integer 1-{MAX_DIALOG_TIMEOUT}"})
+            return
+        log(f"DIALOG giving_up_after={giving_up_after} message={message!r}")
+        try:
+            r = subprocess.run(
+                ["/usr/bin/osascript", "-e", DIALOG_SCRIPT, message, str(giving_up_after)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd="/",
+                timeout=giving_up_after + 30,
+            )
+        except subprocess.TimeoutExpired:
+            self._respond({"error": "osascript dialog timed out"})
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._respond({"error": f"osascript dialog failed: {exc}"})
+            return
+        log(f"  -> exit {r.returncode}")
+        self._respond({
+            "exit": r.returncode,
+            "stdout_b64": base64.b64encode(r.stdout).decode("ascii"),
+            "stderr_b64": base64.b64encode(r.stderr).decode("ascii"),
+        })
 
     def _respond(self, obj: dict):
         try:
